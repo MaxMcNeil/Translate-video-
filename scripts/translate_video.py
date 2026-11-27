@@ -933,7 +933,7 @@ def write_subs(cues, lang, geo, lay, work, stem, lisible=False):
 
 # ---- voix originale : sous-titres construits PAR PHRASE (traduction avec tout le contexte, coupes naturelles)
 FAIBLES = set("""le la les l' de du des d' un une et ou à au aux en ce c' c'est qu' que qui pour par sur dans ne n' se s'
-sa son ses ma mon mes ta ton tes leur leurs je j' tu il elle on nous vous ils elles mais donc car si y est a
+ces cet cette parce lorsque puisque quand comme très plus aussi sa son ses ma mon mes ta ton tes leur leurs je j' tu il elle on nous vous ils elles mais donc car si y est a
 the a an of to and or in on at for with is are was be by as that this from it its but not
 il lo la i gli le di da del della dei degli delle in con su per tra fra e o che un una uno è ma non si
 el los las del en con por para y que es un una no se al
@@ -964,17 +964,22 @@ def faible(mot):
 
 def deux_lignes(t, fs, maxw):
     """Une ligne si elle tient ; sinon 2 lignes équilibrées, jamais une ligne qui finit par « de », « C'est », « the »…"""
+    return deux_lignes_cout(t, fs, maxw)[0]
+
+
+def deux_lignes_cout(t, fs, maxw):
+    """(lignes, défaut) : défaut 0 = une ligne ; sinon déséquilibre + petit mot en fin de ligne (+ dépassement)."""
     if largeur(t, fs) <= maxw:
-        return [t]
+        return [t], 0.0
     ws, best = t.split(), None
     for i in range(1, len(ws)):
         a, b = " ".join(ws[:i]), " ".join(ws[i:])
         la, lb = largeur(a, fs), largeur(b, fs)
-        cout = abs(la - lb) + (10 * maxw if max(la, lb) > maxw else 0) + (0.6 * maxw if faible(ws[i - 1]) else 0) \
+        cout = abs(la - lb) + (10 * maxw if max(la, lb) > maxw else 0) + (1.2 * maxw if faible(ws[i - 1]) else 0) \
             - (0.25 * maxw if re.search(r"[,;:،؛]$", ws[i - 1]) else 0)
         if best is None or cout < best[0]:
             best = (cout, a, b)
-    return [best[1], best[2]] if best else [t]
+    return ([best[1], best[2]], best[0] / maxw) if best else ([t], 0.0)
 
 
 def phrases_orig(segs, max_dur=22.0):
@@ -1010,15 +1015,14 @@ def decouper_phrase(t, fs, maxw):
     for j in range(1, n + 1):
         for i in range(max(0, j - 30), j):
             piece = " ".join(ws[i:j])
-            lignes = deux_lignes(piece, fs, maxw)
-            if len(lignes) > 2 or max(largeur(x, fs) for x in lignes) > maxw * 1.02:
-                if j - i > 1:
-                    continue
+            lignes, defaut = deux_lignes_cout(piece, fs, maxw)
+            if max(largeur(x, fs) for x in lignes) > maxw * 1.02 and j - i > 1:
+                continue
             last = ws[j - 1]
-            c = 3.0                                         # chaque sous-titre de plus coûte un peu
+            c = 3.0 + 6.0 * defaut                          # chaque sous-titre de plus coûte un peu ; lignes mal coupées
             if j < n:
                 c += 0 if SENT_END.search(last) else (1 if SOFT_END.search(last) else 4)
-                c += 6 if faible(last) else 0
+                c += 14 if faible(last) else 0
             if len(piece) < 16 and n > j - i:               # petit bout seul à l'écran
                 c += 7
             if best[i] + c < best[j]:
@@ -1076,7 +1080,7 @@ def zone_texte(geo, lay, lang):
     fs = lay["fs"] or 24
     if lang == "ar":   # l'écriture arabe paraît plus petite à taille égale
         fs = int(fs * 1.15)
-    return fs, geo["w"] * 0.88
+    return fs, min(geo["w"] * 0.88, fs * 21)    # ligne courte même en horizontal : lue d'un coup d'œil
 
 
 def write_subs_lisibles(cues, lang, geo, lay, work, stem, font):
