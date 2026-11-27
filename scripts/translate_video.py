@@ -850,7 +850,9 @@ def layout(geo, mode, lisible=False):
     if mode == "non":
         return {"band": 0, "fs": 0, "stripe": 0}
     portrait = H > W * 1.1
-    k = 0.066 if lisible else 0.058      # voix originale : sous-titres plus gros (seul moyen de suivre)
+    # voix originale : sous-titres plus gros (seul moyen de suivre) ; vertical encore plus gros : une vidéo verticale
+    # est souvent commentée ensuite dans un montage horizontal, où elle est affichée à ~ la moitié de sa taille
+    k = (0.074 if portrait else 0.066) if lisible else 0.058
     fs = int(W * k) if portrait else int(H * k)
     fs = max(fs, 24 if lisible else 20)
     band = int(fs * 3.35)
