@@ -746,12 +746,12 @@ def separate(video, work, dur=300.0):
     return None, {"separation": "ECHEC → voix d'origine coupée", "erreur_separation": err.strip()[-300:]}
 
 
-def build_orig_voice(vocals, segs, video_dur, work):
+def build_orig_voice(vocals, segs, video_dur, work, filtre="highpass=f=90,lowpass=f=7500"):
     """Voix d'origine isolée, filtrée, et gardée UNIQUEMENT pendant que la personne parle.
     Intro / outro / passages musicaux = silence total."""
     tmp = work / "voc48.wav"
     run(["ffmpeg", "-y", "-v", "error", "-i", vocals, "-af",
-         "highpass=f=90,lowpass=f=7500,aresample=48000", "-ac", "1", tmp])
+         f"{filtre},aresample=48000", "-ac", "1", tmp])
     v, _ = sf.read(tmp, dtype="float32")
     n = int(video_dur * SR) + 1
     v = np.pad(v, (0, max(0, n - v.size)))[:n]
@@ -852,7 +852,7 @@ def layout(geo, mode, lisible=False):
     portrait = H > W * 1.1
     # voix originale : sous-titres plus gros (seul moyen de suivre) ; vertical encore plus gros : une vidéo verticale
     # est souvent commentée ensuite dans un montage horizontal, où elle est affichée à ~ la moitié de sa taille
-    k = (0.074 if portrait else 0.066) if lisible else 0.058
+    k = (0.068 if portrait else 0.064) if lisible else 0.058
     fs = int(W * k) if portrait else int(H * k)
     fs = max(fs, 24 if lisible else 20)
     band = int(fs * 3.35)
@@ -916,13 +916,160 @@ def write_subs(cues, lang, geo, lay, work, stem, lisible=False):
     return ass, srt
 
 
+# ---- voix originale : sous-titres construits PAR PHRASE (traduction avec tout le contexte, coupes naturelles)
+FAIBLES = set("""le la les l' de du des d' un une et ou à au aux en ce c' c'est qu' que qui pour par sur dans ne n' se s'
+sa son ses ma mon mes ta ton tes leur leurs je j' tu il elle on nous vous ils elles mais donc car si y est a
+the a an of to and or in on at for with is are was be by as that this from it its but not
+il lo la i gli le di da del della dei degli delle in con su per tra fra e o che un una uno è ma non si
+el los las del en con por para y que es un una no se al
+و في من على إلى أن عن مع ثم أو لا ما هذا هذه التي الذي""".split())
+
+
+def largeur(t, fs):
+    """Largeur approximative (px) d'un texte en Noto Sans gras : lettres étroites / larges comptées à part."""
+    w = 0.0
+    for c in t:
+        if c in " .,;:'’!|ilIjtfr()[]-":
+            w += 0.30
+        elif c in "mwMWœŒ@%":
+            w += 0.92
+        elif c.isupper() or c.isdigit():
+            w += 0.70
+        elif "\u0600" <= c <= "\u06ff":
+            w += 0.55
+        else:
+            w += 0.58
+    return w * fs
+
+
+def faible(mot):
+    m = mot.lower().strip("«»\"“”()")
+    return not re.search(r"[.!?…,;:؟،؛]$", mot) and (m in FAIBLES or len(m) <= 2)
+
+
+def deux_lignes(t, fs, maxw):
+    """Une ligne si elle tient ; sinon 2 lignes équilibrées, jamais une ligne qui finit par « de », « C'est », « the »…"""
+    if largeur(t, fs) <= maxw:
+        return [t]
+    ws, best = t.split(), None
+    for i in range(1, len(ws)):
+        a, b = " ".join(ws[:i]), " ".join(ws[i:])
+        la, lb = largeur(a, fs), largeur(b, fs)
+        cout = abs(la - lb) + (10 * maxw if max(la, lb) > maxw else 0) + (0.6 * maxw if faible(ws[i - 1]) else 0) \
+            - (0.25 * maxw if re.search(r"[,;:،؛]$", ws[i - 1]) else 0)
+        if best is None or cout < best[0]:
+            best = (cout, a, b)
+    return [best[1], best[2]] if best else [t]
+
+
+def phrases_orig(segs, max_dur=22.0):
+    """Regroupe les morceaux de Whisper en PHRASES complètes (fin de phrase, longue pause ou phrase trop longue) :
+    la traduction voit l'idée entière (« far girare in tutti i modi, diffondere… » n'est plus coupé en deux)."""
+    out, cur = [], None
+    for sg in segs:
+        if cur and (sg["start"] - cur["end"] > 1.2 or sg["end"] - cur["start"] > max_dur or len(cur["text"]) > 260):
+            out.append(cur)
+            cur = None
+        if cur is None:
+            cur = dict(sg)
+        else:
+            cur["end"], cur["text"] = sg["end"], f"{cur['text']} {sg['text']}"
+        if SENT_END.search(cur["text"].strip()):
+            out.append(cur)
+            cur = None
+    if cur:
+        out.append(cur)
+    return out
+
+
+def decouper_phrase(t, fs, maxw):
+    """Découpe une phrase traduite en sous-titres de 1 à 2 lignes, aux endroits naturels (ponctuation), sans petit
+    bout orphelin (« toutes circonstances. » seul) ni ligne qui finit par un petit mot. Programmation dynamique."""
+    ws = t.split()
+    n = len(ws)
+    if not n:
+        return []
+    INF = float("inf")
+    best = [0.0] + [INF] * n
+    prev = [0] * (n + 1)
+    for j in range(1, n + 1):
+        for i in range(max(0, j - 30), j):
+            piece = " ".join(ws[i:j])
+            lignes = deux_lignes(piece, fs, maxw)
+            if len(lignes) > 2 or max(largeur(x, fs) for x in lignes) > maxw * 1.02:
+                if j - i > 1:
+                    continue
+            last = ws[j - 1]
+            c = 3.0                                         # chaque sous-titre de plus coûte un peu
+            if j < n:
+                c += 0 if SENT_END.search(last) else (1 if SOFT_END.search(last) else 4)
+                c += 6 if faible(last) else 0
+            if len(piece) < 16 and n > j - i:               # petit bout seul à l'écran
+                c += 7
+            if best[i] + c < best[j]:
+                best[j], prev[j] = best[i] + c, i
+    cuts, j = [], n
+    while j > 0:
+        cuts.append((prev[j], j))
+        j = prev[j]
+    return [" ".join(ws[i:j]) for i, j in reversed(cuts)]
+
+
+def cues_par_phrase(phr, texts, words, fs, maxw):
+    """Horaires : chaque sous-titre suit le débit RÉEL de la phrase parlée (mots horodatés de Whisper), au prorata
+    du texte ; les pauses de la personne sont respectées."""
+    cues = []
+    for p, t in zip(phr, texts):
+        t = re.sub(r"\s+", " ", t or "").strip()
+        if not t:
+            continue
+        pieces = decouper_phrase(t, fs, maxw)
+        src = [w for w in words if w["start"] >= p["start"] - 0.05 and w["end"] <= p["end"] + 0.05] or \
+              [{"word": p["text"], "start": p["start"], "end": p["end"]}]
+        lens = [max(len(w["word"].strip()), 1) for w in src]
+        tot = sum(lens)
+
+        def instant(f):   # instant où la personne a dit la fraction f de sa phrase
+            pos, acc = f * tot, 0
+            for w, L in zip(src, lens):
+                if acc + L >= pos:
+                    return w["start"] + (w["end"] - w["start"]) * max(0.0, min(1.0, (pos - acc) / L))
+                acc += L
+            return src[-1]["end"]
+        T = sum(len(x) for x in pieces) or 1
+        acc = 0
+        bornes = [p["start"]]
+        for x in pieces[:-1]:
+            acc += len(x)
+            bornes.append(instant(acc / T))
+        bornes.append(p["end"])
+        for k, x in enumerate(pieces):
+            cues.append({"start": bornes[k], "end": max(bornes[k + 1], bornes[k] + 0.4), "text": x, "words": []})
+    cues.sort(key=lambda c: c["start"])
+    for k, c in enumerate(cues):     # temps de lecture : au moins 1,2 s et ~16 caractères/s, pris sur le silence suivant
+        besoin = max(1.2, len(c["text"]) / 16.0)
+        limite = cues[k + 1]["start"] - 0.04 if k + 1 < len(cues) else c["end"] + 1.5
+        if c["end"] - c["start"] < besoin:
+            c["end"] = max(c["end"], min(c["start"] + besoin, limite))
+        if k + 1 < len(cues) and c["end"] > cues[k + 1]["start"]:
+            c["end"] = max(cues[k + 1]["start"] - 0.02, c["start"] + 0.3)
+    return cues
+
+
+def zone_texte(geo, lay, lang):
+    """Taille du texte et largeur utile des sous-titres lisibles (même calcul pour la découpe et le rendu)."""
+    fs = lay["fs"] or 24
+    if lang == "ar":   # l'écriture arabe paraît plus petite à taille égale
+        fs = int(fs * 1.15)
+    return fs, geo["w"] * 0.88
+
+
 def write_subs_lisibles(cues, lang, geo, lay, work, stem, font):
     """Voix originale gardée : texte fixe (pas de karaoké qui change de couleur), blanc pur, gras, gros,
     contour noir épais + ombre, 2 lignes courtes maximum, centré dans le bandeau sombre du haut."""
     W, H = geo["w"], geo["h"]
-    fs, band = lay["fs"] or 24, lay["band"]
-    if lang == "ar":   # l'écriture arabe paraît plus petite à taille égale
-        fs = int(fs * 1.15)
+    band = lay["band"]
+    fs, maxw = zone_texte(geo, lay, lang)
     hdr = (
         "[Script Info]\nScriptType: v4.00+\n"
         f"PlayResX: {W}\nPlayResY: {H}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
@@ -935,19 +1082,9 @@ def write_subs_lisibles(cues, lang, geo, lay, work, stem, font):
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     cy = (band - lay["stripe"]) // 2
-    lc = line_chars_for(geo, lay, True)
     lines = []
     for c in cues:
-        t = ass_escape(c["text"])
-        if len(t) > lc:   # coupure en 2 lignes équilibrées, jamais au milieu d'un mot
-            ws, best = t.split(), None
-            for i in range(1, len(ws)):
-                a1, a2 = " ".join(ws[:i]), " ".join(ws[i:])
-                sc = abs(len(a1) - len(a2))
-                if best is None or sc < best[0]:
-                    best = (sc, a1, a2)
-            if best:
-                t = f"{best[1]}\\N{best[2]}"
+        t = "\\N".join(ass_escape(x) for x in deux_lignes(c["text"], fs, maxw))
         lines.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},L,,0,0,0,,"
                      f"{{\\an5\\pos({W // 2},{cy})\\fad(60,40)}}{t}")
     ass = work / f"subs_{lang}.ass"
@@ -1007,7 +1144,10 @@ def max_kbps(geo):
 
 
 def render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok=False, lang=""):
-    if dub is None:      # voix originale gardée : le son d'origine de la vidéo, intact (voix + musique)
+    if dub is None and orig_voice is not None:   # voix originale, musique détectée : la voix seule (isolée)
+        inputs = [*vin(video), "-i", Path(orig_voice).resolve()]
+        a = "[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,apad[a]"
+    elif dub is None:    # voix originale, pas de musique : le son d'origine de la vidéo, intact
         inputs = [*vin(video)]
         a = "[0:a:0]aresample=48000,apad[a]"
     else:
@@ -1348,20 +1488,36 @@ def main():
             head + "\n".join(f"[{s['start']:.1f}] {s['text']}" for s in segs), encoding="utf-8")
         log(f"{len(segs)} phrases")
         orig_voice = build_orig_voice(vocals, segs, geo["dur"], work) if vocals and a.orig_vol > 0 and segs and not ORIG else None
+        if ORIG:
+            # musique de fond = risque de blocage : on garde la VOIX SEULE (isolée par Demucs), à plein volume,
+            # même si la musique est faible ; filtre léger pour une voix naturelle
+            if vocals and segs:
+                orig_voice = build_orig_voice(vocals, segs, geo["dur"], work, "highpass=f=60")
+                log("Voix originale : voix seule gardée, musique de fond supprimée")
+            elif not vocals:
+                warn("Séparation voix/musique impossible : le son d'origine est gardé tel quel (vérifie qu'il n'y a pas "
+                     "de musique protégée avant de publier).")
+            # petite vidéo (TikTok 480 px…) : sortie en haute définition pour des lettres nettes
+            cote = min(geo["w"], geo["h"])
+            if cote < 1080:
+                f = 1080 / cote
+                geo["w"], geo["h"] = int(geo["w"] * f) // 2 * 2, int(geo["h"] * f) // 2 * 2
+                log(f"Petite vidéo : sortie agrandie en {geo['w']}x{geo['h']} (texte net)")
         lay = layout(geo, mode, ORIG)
 
         for lang in langs:
             if segs and ORIG:
+                phr = phrases_orig(segs)
                 if lang == src:
                     stage(f"4. Sous-titres dans la langue parlée ({lang}) : pas de traduction")
-                    texts = [re.sub(r"\s+", " ", s["text"]).strip() for s in segs]
+                    texts = [re.sub(r"\s+", " ", p["text"]).strip() for p in phr]
                 else:
-                    stage(f"4. Traduction {src} → {lang} (sous-titres)")
-                    texts = [re.sub(r"\s+", " ", t or "").strip() for t in translate([s["text"] for s in segs], src, lang)]
+                    stage(f"4. Traduction {src} → {lang} (sous-titres, phrase entière par phrase entière)")
+                    texts = [re.sub(r"\s+", " ", t or "").strip() for t in translate([p["text"] for p in phr], src, lang)]
                 if not any(texts):
                     fail("la traduction n'a rien produit.")
-                timing = [(s["start"], s["end"]) for s in segs]
-                dub, st = None, {"phrases": len(segs), "voix": "originale"}
+                timing = None
+                dub, st = None, {"phrases": len(phr), "voix": "originale"}
             elif segs:
                 stage(f"4. Traduction {src} → {lang}")
                 texts = [clean_for_tts(t) for t in translate([s["text"] for s in segs], src, lang)]
@@ -1381,7 +1537,10 @@ def main():
                 st = {"phrases": 0, "voix_ratees": 0, "accelerees": 0, "ecart_moyen_s": 0}
             stage(f"6. Sous-titres {'très lisibles' if ORIG else 'karaoké'} {lang.upper()} ({mode})")
             check_fonts(lang)
-            cues = build_cues(texts, timing, line_chars_for(geo, lay, ORIG), ORIG)
+            if ORIG and segs:
+                cues = cues_par_phrase(phr, texts, words, *zone_texte(geo, lay, lang))
+            else:
+                cues = build_cues(texts, timing, line_chars_for(geo, lay, ORIG), ORIG)
             ass, srt = write_subs(cues, lang, geo, lay, work, stem, ORIG)
             srt.replace(outdir / srt.name)
             stage(f"7. Montage final {lang.upper()}")
