@@ -1004,7 +1004,7 @@ def max_kbps(geo):
     return max(min(k, budget, 8000), 600)
 
 
-def render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok=False):
+def render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok=False, lang=""):
     if dub is None:      # voix originale gardée : le son d'origine de la vidéo, intact (voix + musique)
         inputs = [*vin(video)]
         a = "[0:a:0]aresample=48000,apad[a]"
@@ -1028,6 +1028,8 @@ def render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok=False
            # plafond de débit : qualité identique à l'œil, fichier toujours sous 2 Go (limite des releases)
            "-maxrate", f"{max_kbps(geo)}k", "-bufsize", f"{2 * max_kbps(geo)}k",
            "-c:a", "aac", "-b:a", "192k", "-t", f"{geo['dur']:.3f}",
+           # marque lue par Montage LV final : sous-titres déjà dans l'image → il n'en rajoute pas une 2e couche
+           *(["-metadata", f"comment=Translate-video : sous-titres incrustés ({lang.upper()})"] if lay["band"] else []),
            "-movflags", "+faststart", Path(out).resolve()]
     run(cmd, cwd=ass.parent)
     chk = probe(out)
@@ -1382,7 +1384,7 @@ def main():
             srt.replace(outdir / srt.name)
             stage(f"7. Montage final {lang.upper()}")
             out = outdir / f"{stem}__{lang.upper()}.mp4"
-            render(video, dub, orig_voice, ass, geo, lay, a.orig_vol, out, silent_ok=not segs or ORIG)
+            render(video, dub, orig_voice, ass, geo, lay, a.orig_vol, out, silent_ok=not segs or ORIG, lang=lang)
             size = out.stat().st_size / 1e6
             if size > 1900:
                 warn(f"Fichier de {size:.0f} Mo : proche de la limite de 2 Go des releases.")

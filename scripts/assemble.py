@@ -125,8 +125,11 @@ def main():
             lst.write_text("".join(f"file '{str(f).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n"
                                    for f in files), encoding="utf-8")
             final = out / f"{stem}__{lang}.mp4"
+            marque = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=comment", "-of",
+                                     "default=nw=1:nk=1", str(files[0])], capture_output=True, text=True).stdout.strip()
             run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst,
                  "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                 *(["-metadata", f"comment={marque}"] if marque else []),
                  "-movflags", "+faststart", final])
             lst.unlink()
             g = probe(final)
