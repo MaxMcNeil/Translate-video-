@@ -42,6 +42,9 @@ VOICE_REVS = [r for r in os.environ.get("TV_VOICE_REVS", "v1.0.0,main").split(",
 VOICE_TEST = {"fr": "Bonjour, ceci est un essai.", "it": "Buongiorno, questa è una prova.",
               "en": "Hello, this is a test.", "ar": "مرحبا، هذا اختبار."}
 NLLB_MODEL = "facebook/nllb-200-distilled-600M"
+# voix originale : la traduction est LUE à l'écran (pas cachée par une voix) → modèle plus grand, plus fidèle
+# (noms propres gardés, contresens rares) ; repli automatique sur le petit modèle s'il ne se charge pas
+NLLB_MODEL_GRAND = "facebook/nllb-200-distilled-1.3B"
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
 
 # Voix Piper par langue de sortie (homme / femme)
@@ -374,17 +377,29 @@ def resegment(words, soft=7.0, hard=12.0, gap=0.7):
 _MT = {}
 
 
-def translate(texts, src, tgt):
+def translate(texts, src, tgt, grand=False):
     if src == tgt:
         return list(texts)
     import torch
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
     torch.set_num_threads(os.cpu_count() or 2)
+    if grand and _MT.get("nom") != NLLB_MODEL_GRAND and not _MT.get("grand_rate"):
+        try:
+            tok_g = hf_load("tokenizer NLLB 1,3 B", lambda local: AutoTokenizer.from_pretrained(
+                NLLB_MODEL_GRAND, local_files_only=local))
+            mod_g = hf_load("modèle NLLB 1,3 B", lambda local: AutoModelForSeq2SeqLM.from_pretrained(
+                NLLB_MODEL_GRAND, local_files_only=local)).eval()
+            _MT.update(tok=tok_g, model=mod_g, nom=NLLB_MODEL_GRAND)
+            log("Traduction : grand modèle NLLB 1,3 B (plus fidèle)")
+        except Exception as e:  # noqa: BLE001
+            _MT["grand_rate"] = True
+            warn(f"Grand modèle de traduction indisponible ({type(e).__name__}) : modèle standard utilisé.")
     if "model" not in _MT:
         _MT["tok"] = hf_load("tokenizer NLLB", lambda local: AutoTokenizer.from_pretrained(
             NLLB_MODEL, local_files_only=local))
         _MT["model"] = hf_load("modèle NLLB", lambda local: AutoModelForSeq2SeqLM.from_pretrained(
             NLLB_MODEL, local_files_only=local)).eval()
+        _MT["nom"] = NLLB_MODEL
     tok, model = _MT["tok"], _MT["model"]
     tok.src_lang = NLLB[src]
     bos = tok.convert_tokens_to_ids(NLLB[tgt])
@@ -1513,7 +1528,7 @@ def main():
                     texts = [re.sub(r"\s+", " ", p["text"]).strip() for p in phr]
                 else:
                     stage(f"4. Traduction {src} → {lang} (sous-titres, phrase entière par phrase entière)")
-                    texts = [re.sub(r"\s+", " ", t or "").strip() for t in translate([p["text"] for p in phr], src, lang)]
+                    texts = [re.sub(r"\s+", " ", t or "").strip() for t in translate([p["text"] for p in phr], src, lang, grand=True)]
                 if not any(texts):
                     fail("la traduction n'a rien produit.")
                 timing = None
