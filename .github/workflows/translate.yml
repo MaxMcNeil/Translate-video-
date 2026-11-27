@@ -9,12 +9,12 @@ on:
         required: true
         default: "fr"
       voix:
-        description: "2) Voix off : auto = homme pour un homme, femme pour une femme (détecté seul) ; ou imposer homme / femme"
+        description: "2) Voix : auto = voix off homme/femme détectée seule ; homme / femme = imposée ; originale = PAS de voix off, la voix d'origine (et son son) est gardée telle quelle + gros sous-titres très lisibles dans la langue du champ 1"
         type: choice
-        options: [auto, homme, femme]
+        options: [auto, homme, femme, originale]
         default: auto
       sous_titres:
-        description: "3) Sous-titres : bandeau karaoké EN HAUT (la vidéo est un peu réduite dessous, rien n'est caché) ou aucun"
+        description: "3) Sous-titres : bandeau karaoké EN HAUT (la vidéo est un peu réduite dessous, rien n'est caché) ou aucun. Avec la voix « originale » : texte fixe, gros et blanc (pas de karaoké) ; « aucun » interdit"
         type: choice
         options:
           - "bandeau karaoké en haut"
@@ -37,7 +37,7 @@ on:
         required: false
         default: "auto"
       volume_original:
-        description: "7) Voix d'origine (musique toujours supprimée) : 0 = coupée, 0.05 = à peine audible, 0.2 = audible"
+        description: "7) Voix d'origine SOUS la voix off (musique supprimée) : 0 = coupée, 0.05 = à peine audible, 0.2 = audible. Ignoré si champ 2 = originale"
         required: false
         default: "0.05"
       modele_whisper:
@@ -71,6 +71,8 @@ jobs:
       IN_LANGS: ${{ inputs.langues }}
       IN_VOL: ${{ inputs.volume_original }}
       IN_SRC: ${{ inputs.langue_source }}
+      IN_VOICE: ${{ inputs.voix }}
+      IN_SUBS: ${{ inputs.sous_titres }}
     outputs:
       tag: ${{ steps.l.outputs.tag }}
       videos: ${{ steps.l.outputs.videos }}
@@ -84,6 +86,8 @@ jobs:
           for l in ${LANGS//,/ }; do
             case "$l" in fr|it|ar|en) ;; *) echo "::error::Champ 1 : « $l » n'est pas géré. Choix : fr, it, ar, en."; err=1 ;; esac
           done
+          case "$IN_VOICE/$IN_SUBS" in originale/aucun*)
+            echo "::error::Champ 2 = « originale » : la vidéo garde sa voix et reçoit des sous-titres. Mets le champ 3 sur le bandeau (pas « aucun »)."; err=1 ;; esac
           N=$(echo "$IN_N" | tr -d ' ' | tr 'A-Z' 'a-z')
           case "$N" in toutes|tout|all|""|[0-9]|[0-9][0-9]) ;; *) echo "::error::Champ 0 : mets un nombre (1, 2, 3…) ou « toutes »."; err=1 ;; esac
           python3 -c "import sys; v=float(sys.argv[1].replace(',','.')); assert 0<=v<=1" "$IN_VOL" 2>/dev/null \

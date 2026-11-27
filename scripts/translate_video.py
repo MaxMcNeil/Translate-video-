@@ -809,7 +809,7 @@ def word_weights(words):
     return out
 
 
-def build_cues(texts, timing, line_chars):
+def build_cues(texts, timing, line_chars, lisible=False):
     """Chaque sous-titre (2 lignes max) + l'horaire de chaque mot pour le karaoké."""
     cues = []
     for text, tm in zip(texts, timing):
@@ -831,31 +831,39 @@ def build_cues(texts, timing, line_chars):
                 acc += dw
             cues.append({"start": t, "end": t + d, "text": p, "words": words})
             t += d
+    if lisible:  # temps de lecture : au moins 1,3 s et ~15 caractères/s, en prenant sur le silence qui suit
+        for k, c in enumerate(cues):
+            besoin = max(1.3, len(c["text"]) / 15.0)
+            limite = cues[k + 1]["start"] - 0.05 if k + 1 < len(cues) else c["end"] + 1.5
+            if c["end"] - c["start"] < besoin:
+                c["end"] = max(c["end"], min(c["start"] + besoin, limite))
     for k in range(len(cues) - 1):  # jamais deux sous-titres superposés
         if cues[k]["end"] > cues[k + 1]["start"]:
             cues[k]["end"] = max(cues[k + 1]["start"] - 0.01, cues[k]["start"] + 0.2)
     return cues
 
 
-def layout(geo, mode):
+def layout(geo, mode, lisible=False):
     """Bandeau en HAUT, dans le cadre : la sortie garde exactement le format de l'entrée.
     La vidéo est légèrement réduite sous le bandeau (rien n'est caché), côtés en flou artistique."""
     W, H = geo["w"], geo["h"]
     if mode == "non":
         return {"band": 0, "fs": 0, "stripe": 0}
     portrait = H > W * 1.1
-    fs = int(W * 0.058) if portrait else int(H * 0.058)
-    fs = max(fs, 20)
+    k = 0.066 if lisible else 0.058      # voix originale : sous-titres plus gros (seul moyen de suivre)
+    fs = int(W * k) if portrait else int(H * k)
+    fs = max(fs, 24 if lisible else 20)
     band = int(fs * 3.35)
     band += band % 2
     stripe = max(int(fs * 0.12), 3)
     return {"band": band, "fs": fs, "stripe": stripe}
 
 
-def line_chars_for(geo, lay):
+def line_chars_for(geo, lay, lisible=False):
     if not lay["fs"]:
         return 40
-    return max(int(geo["w"] * 0.90 / (lay["fs"] * 0.60)), 12)
+    n = max(int(geo["w"] * 0.90 / (lay["fs"] * 0.60)), 12)
+    return min(n, 34) if lisible else n      # lignes courtes : lues d'un coup d'œil
 
 
 # couleurs ASS : &HBBGGRR
@@ -867,10 +875,12 @@ def ass_escape(t):
     return t.replace("\\", "/").replace("{", "(").replace("}", ")")
 
 
-def write_subs(cues, lang, geo, lay, work, stem):
+def write_subs(cues, lang, geo, lay, work, stem, lisible=False):
     W, H = geo["w"], geo["h"]
     fs, band = lay["fs"] or 20, lay["band"]
     font = "Noto Sans Arabic" if lang == "ar" else "Noto Sans"
+    if lisible:
+        return write_subs_lisibles(cues, lang, geo, lay, work, stem, font)
     hdr = (
         "[Script Info]\nScriptType: v4.00+\n"
         f"PlayResX: {W}\nPlayResY: {H}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
@@ -896,6 +906,48 @@ def write_subs(cues, lang, geo, lay, work, stem):
         body = " ".join(parts)
         lines.append(f"Dialogue: 0,{ass_time(s0)},{ass_time(c['end'])},K,,0,0,0,,"
                      f"{{\\an5\\pos({W // 2},{cy})\\fad(120,90)\\blur0.6}}{body}")
+    ass = work / f"subs_{lang}.ass"
+    ass.write_text(hdr + "\n".join(lines) + "\n", encoding="utf-8")
+    srt = work / f"{stem}__{lang.upper()}.srt"
+    srt.write_text("".join(f"{i}\n{srt_time(c['start'])} --> {srt_time(c['end'])}\n{c['text']}\n\n"
+                           for i, c in enumerate(cues, 1)), encoding="utf-8")
+    return ass, srt
+
+
+def write_subs_lisibles(cues, lang, geo, lay, work, stem, font):
+    """Voix originale gardée : texte fixe (pas de karaoké qui change de couleur), blanc pur, gras, gros,
+    contour noir épais + ombre, 2 lignes courtes maximum, centré dans le bandeau sombre du haut."""
+    W, H = geo["w"], geo["h"]
+    fs, band = lay["fs"] or 24, lay["band"]
+    if lang == "ar":   # l'écriture arabe paraît plus petite à taille égale
+        fs = int(fs * 1.15)
+    hdr = (
+        "[Script Info]\nScriptType: v4.00+\n"
+        f"PlayResX: {W}\nPlayResY: {H}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, "
+        "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: L,{font},{fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,"
+        f"100,100,{max(fs // 30, 1)},0,1,{max(fs / 9, 2.5):.1f},{max(fs / 16, 1.5):.1f},5,"
+        f"{int(W * 0.04)},{int(W * 0.04)},0,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    cy = (band - lay["stripe"]) // 2
+    lc = line_chars_for(geo, lay, True)
+    lines = []
+    for c in cues:
+        t = ass_escape(c["text"])
+        if len(t) > lc:   # coupure en 2 lignes équilibrées, jamais au milieu d'un mot
+            ws, best = t.split(), None
+            for i in range(1, len(ws)):
+                a1, a2 = " ".join(ws[:i]), " ".join(ws[i:])
+                sc = abs(len(a1) - len(a2))
+                if best is None or sc < best[0]:
+                    best = (sc, a1, a2)
+            if best:
+                t = f"{best[1]}\\N{best[2]}"
+        lines.append(f"Dialogue: 0,{ass_time(c['start'])},{ass_time(c['end'])},L,,0,0,0,,"
+                     f"{{\\an5\\pos({W // 2},{cy})\\fad(60,40)}}{t}")
     ass = work / f"subs_{lang}.ass"
     ass.write_text(hdr + "\n".join(lines) + "\n", encoding="utf-8")
     srt = work / f"{stem}__{lang.upper()}.srt"
@@ -938,7 +990,8 @@ def video_filter(geo, lay, ass_name):
         f"drawbox=x=0:y={band - st}:w={third}:h={st}:color=0x1F4FB8:t=fill,"
         f"drawbox=x={third}:y={band - st}:w={W - 2 * third}:h={st}:color=0xF2F2F2:t=fill,"
         f"drawbox=x={W - third}:y={band - st}:w={third}:h={st}:color=0xD7263D:t=fill,"
-        f"subtitles={ass_name},setsar=1,format=yuv420p[v]"
+        # filtre « ass » en mise en forme COMPLEXE : sans elle, l'arabe sort en lettres détachées et à l'envers
+        f"ass={ass_name}:shaping=complex,setsar=1,format=yuv420p[v]"
     )
 
 
@@ -952,16 +1005,22 @@ def max_kbps(geo):
 
 
 def render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok=False):
-    inputs = [*vin(video), "-i", Path(dub).resolve()]
-    a = "[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[d]"
-    if orig_voice is not None and orig_vol > 0:
+    if dub is None:      # voix originale gardée : le son d'origine de la vidéo, intact (voix + musique)
+        inputs = [*vin(video)]
+        a = "[0:a:0]aresample=48000,apad[a]"
+    else:
+        inputs = [*vin(video), "-i", Path(dub).resolve()]
+        a = "[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[d]"
+    if dub is None:
+        pass
+    elif orig_voice is not None and orig_vol > 0:
         inputs += ["-i", Path(orig_voice).resolve()]
         a += (f";[2:a]aresample=48000,volume={orig_vol:.3f}[o];"
               "[d][o]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
               "alimiter=limit=0.95,apad[a]")
     else:
         a += ";[d]apad[a]"
-    # Le son d'origine de la vidéo (piste 0:a) n'est JAMAIS utilisé : aucune musique possible.
+    # Voix off : le son d'origine de la vidéo (piste 0:a) n'est JAMAIS utilisé (aucune musique possible).
     cmd = ["ffmpeg", "-y", "-v", "error", *inputs,
            "-filter_complex", f"{video_filter(geo, lay, ass.name)};{a}",
            "-map", "[v]", "-map", "[a]",
@@ -1138,7 +1197,7 @@ def make_plan(video, a, plan_path):
         lang_out = lang
         if lang not in NLLB:
             fail(f"langue détectée « {lang} » non traduisible. Force la langue dans le champ « Langue PARLÉE ».")
-        if a.voice in ("homme", "femme"):
+        if a.voice in ("homme", "femme", "originale"):
             voice_out = a.voice
         else:
             info = assign_voices(vocals, work, segs, "auto")
@@ -1172,7 +1231,7 @@ def main():
     ap.add_argument("--input", required=True)
     ap.add_argument("--langs", default="fr")
     ap.add_argument("--src", default="auto")
-    ap.add_argument("--voice", default="auto", choices=["auto", "homme", "femme", "par-phrase"])
+    ap.add_argument("--voice", default="auto", choices=["auto", "homme", "femme", "par-phrase", "originale"])
     ap.add_argument("--subs", default="bandeau", choices=["bandeau", "bande", "bas", "non"])
     ap.add_argument("--orig-vol", type=float, default=0.05)
     ap.add_argument("--whisper", default="medium")
@@ -1193,6 +1252,7 @@ def main():
     REPORT.update(video=video.name + (f" (partie {a.part})" if a.part else ""), sorties={},
                   parametres=vars(a))
     mode = "non" if a.subs == "non" else "bandeau"
+    ORIG = a.voice == "originale"      # garder la voix d'origine : pas de voix off, seulement des sous-titres
     MAIN["path"] = video
 
     try:
@@ -1211,13 +1271,18 @@ def main():
             fail(f"langue parlée « {src} » inconnue. Mets « auto » ou un code comme ar, it, de, zh, ja.")
         if not 0 <= a.orig_vol <= 1:
             fail("le volume d'origine doit être entre 0 et 1 (ex. 0.05).")
-        if not PIPER_BIN.exists():
+        if ORIG and mode == "non":
+            fail("« voix originale » donne une vidéo SOUS-TITRÉE : choisis le bandeau dans le champ 3 (pas « aucun »).")
+        if not ORIG and not PIPER_BIN.exists():
             fail("moteur de voix Piper absent (étape d'installation ratée).")
         # répétition générale des voix AVANT le long travail (séparation, transcription) : un problème de voix est vu en 1 minute
-        for l in langs:
+        for l in ([] if ORIG else langs):
             for g in (["homme", "femme"] if a.voice in ("auto", "par-phrase") else [a.voice]):
                 voice_model(l, g)
-        log("Voix off : " + ", ".join(sorted({f"{k[0]} {k[1]}" for k in _VOICE_OK if len(k) == 2 and k[1] in ("homme", "femme")})) + " testées et prêtes")
+        if ORIG:
+            log("Voix originale gardée : aucune voix off, sous-titres très lisibles dans : " + ", ".join(langs))
+        else:
+            log("Voix off : " + ", ".join(sorted({f"{k[0]} {k[1]}" for k in _VOICE_OK if len(k) == 2 and k[1] in ("homme", "femme")})) + " testées et prêtes")
         if not video.exists() or video.stat().st_size == 0:
             fail("vidéo absente ou vide.")
         geo = probe(video)
@@ -1261,7 +1326,9 @@ def main():
             fail(f"langue détectée « {src} » non traduisible. Force la langue dans le champ « Langue PARLÉE ».")
         if not segs and not MAIN["chunk"]:
             fail("aucune parole détectée dans la vidéo (musique seule ou silence ?).")
-        if segs:
+        if segs and ORIG:
+            voix_info = {"voix": "originale", "voix_mode": "voix d'origine gardée, sous-titres seulement"}
+        elif segs:
             voix_info = assign_voices(vocals, work, segs, a.voice)
         else:
             voix_info = {"voix": "aucune (passage sans parole)", "voix_mode": "-"}
@@ -1276,11 +1343,22 @@ def main():
         (outdir / f"{stem}__transcription_{src}.txt").write_text(
             head + "\n".join(f"[{s['start']:.1f}] {s['text']}" for s in segs), encoding="utf-8")
         log(f"{len(segs)} phrases")
-        orig_voice = build_orig_voice(vocals, segs, geo["dur"], work) if vocals and a.orig_vol > 0 and segs else None
-        lay = layout(geo, mode)
+        orig_voice = build_orig_voice(vocals, segs, geo["dur"], work) if vocals and a.orig_vol > 0 and segs and not ORIG else None
+        lay = layout(geo, mode, ORIG)
 
         for lang in langs:
-            if segs:
+            if segs and ORIG:
+                if lang == src:
+                    stage(f"4. Sous-titres dans la langue parlée ({lang}) : pas de traduction")
+                    texts = [re.sub(r"\s+", " ", s["text"]).strip() for s in segs]
+                else:
+                    stage(f"4. Traduction {src} → {lang} (sous-titres)")
+                    texts = [re.sub(r"\s+", " ", t or "").strip() for t in translate([s["text"] for s in segs], src, lang)]
+                if not any(texts):
+                    fail("la traduction n'a rien produit.")
+                timing = [(s["start"], s["end"]) for s in segs]
+                dub, st = None, {"phrases": len(segs), "voix": "originale"}
+            elif segs:
                 stage(f"4. Traduction {src} → {lang}")
                 texts = [clean_for_tts(t) for t in translate([s["text"] for s in segs], src, lang)]
                 if not any(texts):
@@ -1293,17 +1371,18 @@ def main():
                 dub, timing, st = build_dub(segs, texts, models, geo["dur"], work)
             else:
                 texts, timing = [], []
-                dub = work / "dub.wav"
-                sf.write(dub, np.zeros(int(geo["dur"] * SR) + 1, dtype=np.float32), SR)
+                dub = None if ORIG else work / "dub.wav"
+                if dub is not None:
+                    sf.write(dub, np.zeros(int(geo["dur"] * SR) + 1, dtype=np.float32), SR)
                 st = {"phrases": 0, "voix_ratees": 0, "accelerees": 0, "ecart_moyen_s": 0}
-            stage(f"6. Sous-titres karaoké {lang.upper()} ({mode})")
+            stage(f"6. Sous-titres {'très lisibles' if ORIG else 'karaoké'} {lang.upper()} ({mode})")
             check_fonts(lang)
-            cues = build_cues(texts, timing, line_chars_for(geo, lay))
-            ass, srt = write_subs(cues, lang, geo, lay, work, stem)
+            cues = build_cues(texts, timing, line_chars_for(geo, lay, ORIG), ORIG)
+            ass, srt = write_subs(cues, lang, geo, lay, work, stem, ORIG)
             srt.replace(outdir / srt.name)
             stage(f"7. Montage final {lang.upper()}")
             out = outdir / f"{stem}__{lang.upper()}.mp4"
-            render(video, dub, orig_voice, ass, geo, lay, a.orig_vol, out, silent_ok=not segs)
+            render(video, dub, orig_voice, ass, geo, lay, a.orig_vol, out, silent_ok=not segs or ORIG)
             size = out.stat().st_size / 1e6
             if size > 1900:
                 warn(f"Fichier de {size:.0f} Mo : proche de la limite de 2 Go des releases.")
