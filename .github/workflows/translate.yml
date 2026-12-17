@@ -96,9 +96,26 @@ jobs:
             || { echo "::error::Champ 6 : mets « auto » ou un code de langue (ar, it, de, zh, ja…)."; err=1; }
           exit $err
 
+      # fichier = LIEN d'une vidéo (TikTok, Instagram, X… envoyés par le partage Termux quand le téléphone ne sait pas
+      # la télécharger) : téléchargée ICI puis déposée dans la release, et la suite continue comme d'habitude
+      - name: Lien → vidéo dans la release
+        if: startsWith(inputs.fichier, 'http')
+        run: |
+          set -euo pipefail
+          pip install -q -U "yt-dlp[default,curl-cffi]"
+          T="${IN_TAG:-a-traduire}"; mkdir -p /tmp/dl
+          yt-dlp --no-playlist --restrict-filenames --retries 10 -f "bv*[height<=1080]+ba/b" --merge-output-format mp4 \
+            -o "/tmp/dl/%(title).60B-%(id)s.%(ext)s" "$IN_FILE"
+          F=$(ls /tmp/dl/*.mp4 | head -1); N=$(basename "$F")
+          gh release view "$T" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$T" -R "$GITHUB_REPOSITORY" -t "🌍 Vidéos à traduire" -n "Déposées par le partage Termux"
+          gh release upload "$T" "$F" -R "$GITHUB_REPOSITORY" --clobber
+          echo "TAG_LIEN=$T" >> "$GITHUB_ENV"; echo "FILE_LIEN=$N" >> "$GITHUB_ENV"
+          echo "Vidéo téléchargée depuis le lien : $N"
+
       - name: Lister les vidéos de la release
         id: l
         run: |
+          [ -n "${FILE_LIEN:-}" ] && { IN_FILE="$FILE_LIEN"; IN_TAG="$TAG_LIEN"; }   # vidéo venue d'un lien
           set -euo pipefail
           R="$GITHUB_REPOSITORY"
           gh api "repos/$R/releases?per_page=100" > releases.json
