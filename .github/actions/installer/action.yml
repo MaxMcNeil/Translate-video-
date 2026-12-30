@@ -37,6 +37,15 @@ runs:
         done
         python -c "import faster_whisper, transformers, torch, torchaudio, soundfile, demucs.separate, librosa; print('dépendances OK', torch.__version__, torchaudio.__version__)"
 
+    # repère les sous-titres déjà incrustés dans la vidéo (pour les flouter). Jamais bloquant : sans lui, vidéo telle quelle.
+    - name: Détecteur de sous-titres d'origine
+      shell: bash
+      run: |
+        { timeout 5m pip install -q --retries 3 --no-deps rapidocr-onnxruntime==1.4.4 \
+          && timeout 5m pip install -q --retries 3 "numpy==1.26.4" "opencv-python-headless==4.10.0.84" onnxruntime pyclipper shapely six pillow pyyaml tqdm \
+          && python -c "import rapidocr_onnxruntime, cv2, faster_whisper; print('détecteur de sous-titres OK')"; } \
+          || echo "::warning::Détecteur de sous-titres d'origine non installé : ils ne seront pas floutés (le reste marche)."
+
     - name: Moteur de voix Piper
       shell: bash
       run: |
