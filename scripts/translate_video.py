@@ -1124,19 +1124,25 @@ def check_fonts(lang):
         warn(f"Police « {want} » absente (remplacée par « {got} ») : rendu des sous-titres dégradé.")
 
 
+try:
+    from soustitres_origine import filtre as cacher, preparer as sous_titres_origine
+except ImportError:                     # fichier absent : la traduction marche comme avant
+    cacher, sous_titres_origine = None, lambda *a, **k: None
+
+
 # ------------------------------------------------------------------ rendu
-def video_filter(geo, lay, ass_name):
+def video_filter(geo, lay, ass_name, source="[0:v:0]"):
     W, H = geo["w"], geo["h"]
     band = lay["band"]
     # en mode partie : cadence fixe identique pour toutes les parties → recollage sans défaut
     fps = f"fps={geo['force_fps']}," if geo.get("force_fps") else ""
     if not band:
-        return f"[0:v:0]{fps}scale={W}:{H}:flags=lanczos,setsar=1,format=yuv420p[v]"
+        return f"{source}{fps}scale={W}:{H}:flags=lanczos,setsar=1,format=yuv420p[v]"
     vh = H - band
     st = lay["stripe"]
     third = W // 3
     return (
-        f"[0:v:0]{fps}setsar=1,split=2[a][b];"
+        f"{source}{fps}setsar=1,split=2[a][b];"
         # fond : la vidéo elle-même agrandie, floutée et assombrie (remplit les côtés)
         f"[a]scale={W}:{vh}:force_original_aspect_ratio=increase:flags=bilinear,crop={W}:{vh},"
         f"boxblur=luma_radius=24:luma_power=2,eq=brightness=-0.18:saturation=0.8[bg];"
@@ -1162,7 +1168,7 @@ def max_kbps(geo):
     return max(min(k, budget, 8000), 600)
 
 
-def render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok=False, lang=""):
+def render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok=False, lang="", masque=None):
     if dub is None and orig_voice is not None:   # voix originale, musique détectée : la voix seule (isolée)
         inputs = [*vin(video), "-i", Path(orig_voice).resolve()]
         a = "[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,apad[a]"
@@ -1183,7 +1189,8 @@ def render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok=False
         a += ";[d]apad[a]"
     # Voix off : le son d'origine de la vidéo (piste 0:a) n'est JAMAIS utilisé (aucune musique possible).
     cmd = ["ffmpeg", "-y", "-v", "error", *inputs,
-           "-filter_complex", f"{video_filter(geo, lay, ass.name)};{a}",
+           "-filter_complex", (f"{cacher(masque, '[0:v:0]', '[propre]')};{video_filter(geo, lay, ass.name, '[propre]')};{a}"
+                               if masque else f"{video_filter(geo, lay, ass.name)};{a}"),
            "-map", "[v]", "-map", "[a]",
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
            # plafond de débit : qualité identique à l'œil, fichier toujours sous 2 Go (limite des releases)
@@ -1192,7 +1199,13 @@ def render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok=False
            # marque lue par Montage LV final : sous-titres déjà dans l'image → il n'en rajoute pas une 2e couche
            *(["-metadata", f"comment=Translate-video : sous-titres incrustés ({lang.upper()})"] if lay["band"] else []),
            "-movflags", "+faststart", Path(out).resolve()]
-    run(cmd, cwd=ass.parent)
+    try:
+        run(cmd, cwd=ass.parent)
+    except Exception as e:
+        if not masque:
+            raise
+        warn(f"Rendu avec les sous-titres d'origine floutés impossible ({str(e)[-160:]}) → refait sans les flouter.")
+        return render(video, dub, orig_voice, ass, geo, lay, orig_vol, out, silent_ok, lang)
     chk = probe(out)
     problems = []
     if abs(chk["dur"] - geo["dur"]) > 1.5:
@@ -1230,6 +1243,8 @@ def write_report(outdir, stem):
           f"(séparation : {r.get('separation', '?')}) |",
           f"| Voix off | {r.get('voix', '?')} ({r.get('voix_mode', '?')}, voix d'origine ≈ {r.get('hauteur_voix_hz', '?')} Hz) |",
           f"| Mots transcrits | {r.get('mots', '?')} — phrases : {r.get('phrases', '?')} |"]
+    if r.get("sous_titres_origine"):
+        L.append(f"| Sous-titres d'origine dans l'image | {r['sous_titres_origine']} |")
     for lang, s in r.get("sorties", {}).items():
         L.append(f"| Sortie {lang.upper()} | {s.get('fichier')} — {s.get('phrases')} phrases doublées, "
                  f"{s.get('accelerees')} accélérées, {s.get('voix_ratees')} ratées, "
@@ -1523,6 +1538,12 @@ def main():
                 geo["w"], geo["h"] = int(geo["w"] * f) // 2 * 2, int(geo["h"] * f) // 2 * 2
                 log(f"Petite vidéo : sortie agrandie en {geo['w']}x{geo['h']} (texte net)")
         lay = layout(geo, mode, ORIG)
+        # sous-titres déjà incrustés dans l'image (autre langue) : repérés une fois pour toutes les langues, puis floutés
+        masque = None
+        if lay["band"]:
+            stage("3b. Sous-titres d'origine")
+            masque = sous_titres_origine(video, geo["dur"], work, vin(video), log=log)
+            REPORT["sous_titres_origine"] = "repérés → floutés" if masque else "aucun repéré"
 
         for lang in langs:
             if segs and ORIG:
@@ -1564,7 +1585,7 @@ def main():
             srt.replace(outdir / srt.name)
             stage(f"7. Montage final {lang.upper()}")
             out = outdir / f"{stem}__{lang.upper()}.mp4"
-            render(video, dub, orig_voice, ass, geo, lay, a.orig_vol, out, silent_ok=not segs or ORIG, lang=lang)
+            render(video, dub, orig_voice, ass, geo, lay, a.orig_vol, out, silent_ok=not segs or ORIG, lang=lang, masque=masque)
             size = out.stat().st_size / 1e6
             if size > 1900:
                 warn(f"Fichier de {size:.0f} Mo : proche de la limite de 2 Go des releases.")
